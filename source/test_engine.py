@@ -1,6 +1,6 @@
 import unittest
 import os, sqlite3, tempfile
-from engine import Problem, Shared, Tracker, grams_per_meter
+from engine import Problem, Shared, Tracker, grams_per_meter, name
 
 GPM = grams_per_meter("PLA")
 
@@ -56,6 +56,168 @@ class Rolls(Base):
             with self.assertRaises(Problem):
                 self.t.new_roll(bad)
         self.assertEqual(self.t.view()["rolls"], [])
+
+
+class Samples(Base):
+    def test_samples_have_their_own_numbers(self):
+        self.assertEqual(self.t.new_roll({}), 1)
+        a = self.t.new_roll({"sample": True, "color": "Magenta"})
+        b = self.t.new_roll({"sample": True, "full_g": "8"})
+        self.assertEqual([name(a), name(b)], ["Sample S1", "Sample S2"])
+        self.assertEqual(self.t.new_roll({}), 2)
+        self.assertEqual([r["number"] for r in self.t.view()["rolls"]], [1, 2, a, b])
+        self.assertEqual((self.t.left(a), self.t.left(b), self.t.view()["rolls"][2]["low"]), (10, 8, False))
+        self.assertEqual((self.t.view()["next"], self.t.view()["next_sample"] - b), (3, 1))
+        for text in ("S1", "s1", " #s1 "):
+            self.assertEqual(self.t.roll(text)["color"], "Magenta")
+        for bad in ("S9", "S", "S-1", "S0", "SS1", "S" + "9" * 30):
+            with self.assertRaises(Problem, msg=bad):
+                self.t.roll(bad)
+
+    def test_a_sample_is_tracked_like_a_roll(self):
+        self.see()
+        n = self.t.new_roll({"sample": True}, slot=2)
+        self.plans["x"] = {2: 30}
+        self.see(status="printing", file="x", active=2)
+        self.assertIn("Sample S1 has 10 g left", self.t.view()["warnings"][0])
+        self.see(status="completed", file="x", meter=100 + 4 / GPM, progress=1, secs=99, active=2)
+        self.assertLess(self.t.left(n), 10)
+        self.t.delete_roll("S1")
+        v = self.t.view()
+        self.assertEqual(name(list(v["gone"].values())[0]), "Sample S1")
+        self.assertEqual((v["next"], self.t.new_roll({"sample": True})), (1, n))
+
+
+class Deleting(Base):
+    def test_a_deleted_roll_frees_its_number_and_its_prints_stay(self):
+        a, b = self.load(1, 2)
+        self.t.edit_roll(b, {"price": 20})
+        self.plans["x"] = {2: 50}
+        self.see(status="printing", file="x", active=2)
+        self.see(status="completed", file="x", meter=100 + 50 / GPM, progress=1, secs=99, active=2)
+        before = self.t.view()["jobs"][0]
+        self.assertEqual([u["roll"] for u in before["uses"]], [b])
+        self.t.delete_roll(b)
+        v = self.t.view()
+        self.assertEqual([r["number"] for r in v["rolls"]], [a])
+        use, = v["jobs"][0]["uses"]
+        self.assertEqual((v["gone"][use["roll"]], use["g"], v["jobs"][0]["cost"]), (b, before["g"], before["cost"]))
+        self.assertGreater(before["cost"], 0)
+        for act in (lambda: self.t.assign(2, b), lambda: self.t.edit_roll(b, {"color": "x"}),
+                    lambda: self.t.move_use(before["uses"][0]["id"], b), lambda: self.t.delete_roll(b),
+                    lambda: self.t.delete_roll(use["roll"])):
+            with self.assertRaises(Problem):
+                act()
+        self.assertEqual(v["next"], b)
+        self.assertEqual(self.t.new_roll({"left": 1000}), b)      # the number is used again
+        self.assertEqual(self.t.left(b), 1000)                    # the old roll's print is not taken off it
+        self.t.delete_roll(b)
+        v = self.t.view()
+        self.assertEqual((v["next"], sorted(v["gone"].values())), (b, [b, b]))
+
+    def test_deleting_one_in_the_middle_changes_no_other_number(self):
+        for _ in range(4): self.t.new_roll({})
+        self.t.delete_roll(2)
+        self.assertEqual(self.t.new_roll({}), 5)
+        self.t.finish_roll(5)
+        self.assertEqual(self.t.new_roll({}), 6)
+
+    def test_rolls_deleted_before_numbers_were_freed(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            path = os.path.join(d, "x.db")
+            t = Tracker(path)
+            for _ in range(4): t.new_roll({"left": 100})
+            j = t.run("INSERT INTO jobs(file,started,ended,state) VALUES('x',1,2,'done')")
+            t.run("INSERT INTO uses(job,slot,roll,g,created) VALUES(?,2,2,7,1)", j)
+            t.run("UPDATE rolls SET deleted=5 WHERE number IN (2,3,4)")
+            t.db.close()
+            for _ in range(2):                                     # opening it again changes nothing more
+                t = Tracker(path)
+                v = t.view()
+                self.assertEqual(([r["number"] for r in v["rolls"]], v["next"], sorted(v["gone"].values())), ([1], 2, [2, 3, 4]))
+                self.assertEqual(v["gone"][v["jobs"][0]["uses"][0]["roll"]], 2)
+                t.db.close()
+
+    def test_a_loaded_roll_added_by_mistake(self):
+        n, = self.load(1)
+        self.t.delete_roll(n)
+        self.assertEqual((self.slot(1)["roll"], self.slot(1)["prev"], self.slot(1)["ask"]), (None, None, 1))
+        self.see(off=(1,)); self.see(off=(1,))
+        self.assertIsNone(self.slot(1)["prev"])
+
+    def test_a_roll_that_came_off_is_not_offered_again(self):
+        n, = self.load(1)
+        self.see(off=(1,)); self.see(off=(1,))
+        self.assertEqual(self.slot(1)["prev"], n)
+        self.t.delete_roll(n)
+        self.assertEqual((self.slot(1)["prev"], self.slot(1)["ask"]), (None, 0))
+
+    def test_a_roll_in_a_running_print_is_kept(self):
+        a, b = self.load(1, 2)
+        self.see(status="printing", file="x")
+        with self.assertRaises(Problem):
+            self.t.delete_roll(a)
+        self.assertEqual(self.t.left(a), 500)
+        shelf = self.t.new_roll({})
+        self.t.delete_roll(shelf)
+        self.see(status="completed", file="x", progress=1, secs=99)
+        self.t.delete_roll(a)
+        self.assertEqual([r["number"] for r in self.t.view()["rolls"]], [b])
+
+    def test_the_next_number_with_no_rolls(self):
+        self.assertEqual(self.t.view()["next"], 1)
+        self.t.delete_roll(self.t.new_roll({}))
+        self.assertEqual((self.t.view()["rolls"], self.t.view()["next"]), ([], 1))
+
+
+# From a real label: High Speed Matte PETG, Red.
+LABEL = {"material": "PETG", "color": "Red", "bed": "70", "bed_max": "80", "spool_max": "70",
+         "temps": [["300", "600", "255", "270"], ["50", "100", "230", "240"], ["100", "300", "240", "255"]]}
+
+
+class Temperatures(Base):
+    def only(self):
+        return self.t.view()["rolls"][0]
+
+    def test_a_label_with_a_temperature_for_each_speed(self):
+        n = self.t.new_roll(LABEL)
+        r = self.only()
+        self.assertEqual(r["temps"], [[50, 100, 230, 240], [100, 300, 240, 255], [300, 600, 255, 270]])
+        self.assertEqual((r["bed"], r["bed_max"], r["spool_max"]), (70, 80, 70))
+        self.t.edit_roll(n, {"color": "Dark red"})
+        self.assertEqual(len(self.only()["temps"]), 3)
+        self.t.edit_roll(n, {"temps": [], "spool_max": ""})
+        self.assertEqual((self.only()["temps"], self.only()["spool_max"]), ([], None))
+
+    def test_one_temperature_instead_of_a_range(self):
+        self.t.new_roll({"temps": [["", "100", "230", ""], ["", "", "", ""]]})
+        self.assertEqual(self.only()["temps"], [[0, 100, 230, 230]])
+
+    def test_bad_temperatures_change_nothing(self):
+        for bad in ({"temps": [["100", "50", "230", "240"]]}, {"temps": [["50", "100", "240", "230"]]},
+                    {"temps": [["50", "100", "", ""]]}, {"temps": [["50", "", "230", "240"]]},
+                    {"temps": [["50", "100", "x", "240"]]}, {"temps": [["50", "100"]]}, {"temps": "hot"},
+                    {"temps": [5]}, {"temps": [["1", "2", "200", "210"]] * 50},
+                    {"bed": "80", "bed_max": "70"}, {"spool_max": "9999"}):
+            with self.assertRaises(Problem, msg=str(bad)):
+                self.t.new_roll(bad)
+        self.assertEqual(self.t.view()["rolls"], [])
+
+    def test_rolls_saved_by_version_1_0_are_kept(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            path = os.path.join(d, "old.db")
+            t = Tracker(path)
+            t.new_roll({"brand": "Old", "left": 904.4, "nozzle": 210, "bed": 60})
+            for column in ("temps", "bed_max", "spool_max", "deleted", "was"):
+                t.run(f"ALTER TABLE rolls DROP COLUMN {column}")
+            t.db.close()
+            t = Tracker(path)
+            r = t.view()["rolls"][0]
+            self.assertEqual((r["brand"], r["left"], r["nozzle"], r["bed"]), ("Old", 904.4, 210, 60))
+            self.assertEqual((r["temps"], r["bed_max"], r["spool_max"]), ([], None, None))
+            t.edit_roll(1, LABEL)
+            self.assertEqual(len(t.view()["rolls"][0]["temps"]), 3)
+            t.db.close()
 
 
 class Swaps(Base):

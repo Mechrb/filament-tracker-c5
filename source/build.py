@@ -1,7 +1,7 @@
 """Joins the engine, the page and the Orca part into the one file OrcaSlicer installs."""
 import pathlib, re
 here = pathlib.Path(__file__).parent
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 page = (here / "page.html").read_text("utf-8")
 engine = (here / "engine.py").read_text("utf-8")
 shell = (here / "shell.py").read_text("utf-8")

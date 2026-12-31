@@ -227,7 +227,7 @@ class Service:
         return {**view, "printer": self.live, "files": self.printer.files if self.printer else [],
                 # The serial number and access code never go back to the page, so screenshots are safe.
                 "setup": {"ready": bool(self.printer), "host": saved.get("host", ""), "neighbour": os.path.exists(self.neighbour()),
-                          "desktop": not view["rolls"] and os.path.exists(self.desktop_version())},
+                          "desktop": not view["rolls"] and not view["gone"] and os.path.exists(self.desktop_version())},
                 "version": VERSION}
 
     def connect(self, c):
@@ -265,8 +265,8 @@ class Service:
 
     def bring_in(self):
         """Copy rolls and prints from the stand-alone Filament Tracker."""
-        if self.tracker.view()["rolls"]:
-            raise Problem("There are already rolls here, so nothing was copied.")
+        if self.tracker.one("SELECT 1 FROM rolls"):
+            raise Problem("There have already been rolls here, so nothing was copied.")
         copy = os.path.join(self.home, "import.db")
         try:
             with open(self.desktop_version(), "rb") as src, open(copy, "wb") as dst:
@@ -304,11 +304,14 @@ class Service:
             with open(os.path.join(folder, name), "x", encoding="utf-8-sig", newline="") as f:
                 w = csv.writer(f)
                 w.writerow(["Roll", "Brand", "Material", "Color", "Grams left", "Full roll g", "Slot",
-                            "Price", "Nozzle C", "Bed C", "Last dried", "Finished", "Notes"])
+                            "Price", "Nozzle C", "Nozzle C by speed", "Bed C", "Bed max C",
+                            "Spool limit C", "Last dried", "Finished", "Notes"])
                 for r in self.tracker.view()["rolls"]:
                     w.writerow([safe(v) for v in (
-                        r["number"], r["brand"], r["material"], r["color"], r["left"], r["full_g"],
-                        r["slot"] or "", r["price"], r["nozzle"], r["bed"], r["dried"],
+                        tag(r["number"]), r["brand"], r["material"], r["color"], r["left"], r["full_g"],
+                        r["slot"] or "", r["price"], r["nozzle"],
+                        "; ".join(f"{c:g}-{d:g} at {a:g}-{b:g} mm/s" for a, b, c, d in r["temps"]),
+                        r["bed"], r["bed_max"], r["spool_max"], r["dried"],
                         "yes" if r["finished"] else "", r["notes"])])
         except OSError:
             raise Problem("The spreadsheet was not saved. If OrcaSlicer asked for permission, "
@@ -338,6 +341,8 @@ class Service:
             t.log_use(b.get("roll"), b.get("grams"), b.get("note"))
         elif path == "roll/finish":
             t.finish_roll(b.get("roll"), bool(b.get("finished")))
+        elif path == "roll/delete":
+            t.delete_roll(b.get("roll"))
         elif path == "use/move":
             t.move_use(b.get("use"), b.get("roll"))
         elif path == "use/grams":

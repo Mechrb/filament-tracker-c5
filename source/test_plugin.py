@@ -132,6 +132,43 @@ class Plugin(unittest.TestCase):
         self.assertIn("error", send(h, p, "import"))
         self.assertEqual(send(h, p, "roll/new")["number"], 2)
 
+    def test_speed_temperatures_reach_the_page_and_the_spreadsheet(self):
+        import csv
+        from unittest import mock
+        from test_engine import LABEL
+        h, p = self.open()
+        send(h, p, "roll/new", **LABEL)
+        send(h, p, "roll/new", material="PLA", sample=True)
+        r = send(h, p, "state")["state"]["rolls"]
+        self.assertEqual(r[0]["temps"][0], [50, 100, 230, 240])
+        with mock.patch.object(h.module.os.path, "expanduser", lambda _: str(self.dir)):
+            self.assertIn("saved", send(h, p, "csv"))
+        made, = self.dir.glob("Filament rolls*.csv")
+        with open(made, encoding="utf-8-sig", newline="") as f:
+            red, plain = csv.DictReader(f)
+        self.assertEqual(red["Nozzle C by speed"],
+                         "230-240 at 50-100 mm/s; 240-255 at 100-300 mm/s; 255-270 at 300-600 mm/s")
+        self.assertEqual((red["Bed C"], red["Bed max C"], red["Spool limit C"]), ("70.0", "80.0", "70.0"))
+        self.assertEqual((red["Roll"], plain["Roll"]), ("1", "S1"))
+        self.assertEqual((plain["Nozzle C by speed"], plain["Spool limit C"]), ("", ""))
+
+    def test_deleting_every_roll_does_not_invite_an_import_over_the_history(self):
+        h, p = self.open()
+        h.module.Service.desktop_version = staticmethod(lambda: __file__)
+        self.assertTrue(send(h, p, "state")["state"]["setup"]["desktop"])
+        send(h, p, "roll/new")
+        s = send(h, p, "roll/delete", roll=1)["state"]
+        self.assertEqual((s["rolls"], s["next"], s["setup"]["desktop"]), ([], 1, False))
+        self.assertIn("already", send(h, p, "import")["error"])
+        self.assertIn("error", send(h, p, "roll/delete", roll=1))
+
+    def test_the_material_list_has_no_repeats_and_covers_the_usual_types(self):
+        import re
+        block = re.search(r"const MATERIALS=\{(.*?)\};", (pathlib.Path(__file__).parent / "page.html").read_text("utf-8"), re.S)[1]
+        names = [n.strip() for group in re.findall(r':"([^"]+)"', block) for n in group.split(",")]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertLessEqual({"PLA", "PLA+", "PETG", "PETG Matte", "ABS", "ASA", "TPU", "PA6-CF", "PC", "PCTG", "PVA", "PEEK"}, set(names))
+
     def test_nonsense_messages_do_not_break_it(self):
         h, p = self.open()
         for m in (None, [], {}, {"do": 5}, {"do": "nope"}, {"do": "roll/new", "body": "x"},

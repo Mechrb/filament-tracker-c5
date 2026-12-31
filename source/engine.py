@@ -12,7 +12,12 @@ HOLD = {"busy", "calibrate_doing", "canceling", "cancelling", "error"}
 DENSITY = {"PLA": 1.24, "PETG": 1.27, "ABS": 1.04, "ASA": 1.07, "TPU": 1.21,
            "PC": 1.20, "PA": 1.14, "PVA": 1.23, "HIPS": 1.04}
 ROLL_TEXT = ("brand", "material", "color", "hex", "dried", "notes")
-ROLL_NUMBERS = ("full_g", "spool_g", "price", "nozzle", "bed", "low_g")
+ROLL_NUMBERS = ("full_g", "spool_g", "price", "nozzle", "bed", "bed_max", "spool_max", "low_g")
+HEAT = {"nozzle": "Nozzle temp", "bed": "Bed temp", "bed_max": "Highest bed temp", "spool_max": "Spool heat limit"}
+# Columns added after 1.0.0. Older data gets them the first time it is opened.
+ADDED = (("jobs", "shared", "INTEGER DEFAULT 0"), ("rolls", "temps", "TEXT DEFAULT '[]'"),
+         ("rolls", "bed_max", "REAL"), ("rolls", "spool_max", "REAL"), ("rolls", "deleted", "REAL"), ("rolls", "was", "INTEGER"))
+SAMPLES = 1_000_000  # samples are numbered from here, and shown as S1, S2, so they never use up roll numbers
 GAP_SECONDS = 120
 MISSED_METERS = 1.0
 
@@ -21,7 +26,8 @@ CREATE TABLE IF NOT EXISTS rolls(
   number INTEGER PRIMARY KEY AUTOINCREMENT, brand TEXT DEFAULT '', material TEXT DEFAULT 'PLA',
   color TEXT DEFAULT '', hex TEXT DEFAULT '#888888', dried TEXT DEFAULT '', notes TEXT DEFAULT '',
   full_g REAL DEFAULT 1000, spool_g REAL, price REAL, nozzle REAL, bed REAL, low_g REAL DEFAULT 150,
-  created REAL, finished REAL);
+  created REAL, finished REAL, temps TEXT DEFAULT '[]', bed_max REAL, spool_max REAL,
+  deleted REAL, was INTEGER);
 CREATE TABLE IF NOT EXISTS changes(
   id INTEGER PRIMARY KEY, roll INTEGER, ts REAL, delta REAL, kind TEXT, note TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS slots(
@@ -46,6 +52,14 @@ class Shared(dict):
     every color, so the split comes from which slot is active while filament is used."""
 
 
+def tag(n):
+    return f"S{n - SAMPLES}" if n > SAMPLES else str(n)
+
+
+def name(n):
+    return ("Sample " if n > SAMPLES else "Roll ") + tag(n)
+
+
 def grams_per_meter(material):
     base = (material or "PLA").upper()
     density = next((d for name, d in DENSITY.items() if base.startswith(name)), 1.24)
@@ -62,14 +76,39 @@ def number(value, label, low=0, high=100000):
     return value
 
 
+def speed_temps(rows):
+    """Nozzle temps by print speed, as filament labels list them: [mm/s from, to, °C from, to]."""
+    if not isinstance(rows, (list, tuple)) or len(rows) > 12:
+        raise Problem("Enter up to 12 speed ranges.")
+    out = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) != 4:
+            raise Problem("Fill in the speeds and temps for each speed range.")
+        slow, fast, cool, hot = (None if v in (None, "") else v for v in row)
+        if slow is fast is cool is hot is None:
+            continue
+        slow = number(0 if slow is None else slow, "Print speed", 0, 2000)
+        fast = number(fast, "The top speed in each range", 0, 2000)
+        cool = number(cool, "The nozzle temp for each speed range", 0, 500)
+        hot = cool if hot is None else number(hot, "Nozzle temp", 0, 500)
+        if slow > fast or cool > hot:
+            raise Problem("In each speed range, put the lower number first.")
+        out.append([slow, fast, cool, hot])
+    return sorted(out)
+
+
 class Tracker:
     def __init__(self, path):
         self.lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
-        if "shared" not in [r["name"] for r in self.rows("PRAGMA table_info(jobs)")]:
-            self.run("ALTER TABLE jobs ADD COLUMN shared INTEGER DEFAULT 0")
+        for table, column, kind in ADDED:
+            if column not in [r["name"] for r in self.rows(f"PRAGMA table_info({table})")]:
+                self.run(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        with self.atomic():
+            for r in self.rows("SELECT number FROM rolls WHERE deleted IS NOT NULL AND number>0"):
+                self._free_number(r["number"])
         self.absent = {}
         self.on = 0  # the slot last seen printing; the printer reports 0 during a color change
 
@@ -96,12 +135,13 @@ class Tracker:
 
     def roll(self, n):
         try:
-            n = int(str(n).strip().lstrip("#"))
+            text = str(n).strip().lstrip("#").upper()
+            n = SAMPLES + int(text[1:]) if text[:1] == "S" and text[1:].isdecimal() else int(text)
         except ValueError:
-            raise Problem("Enter the roll number, such as 3.") from None
-        row = self.one("SELECT * FROM rolls WHERE number=?", n) if 0 < n < 2**31 else None
+            raise Problem("Enter the number on the label, such as 3, or S3 for a sample.") from None
+        row = self.one("SELECT * FROM rolls WHERE number=? AND deleted IS NULL", n) if 0 < n < 2**31 else None
         if not row:
-            raise Problem(f"There is no roll {n}. Check the number on the label.")
+            raise Problem(f"There is no {name(n).lower() if n <= SAMPLES else 'sample ' + tag(n)}. Check the number on the label.")
         return row
 
     def left(self, n):
@@ -119,13 +159,18 @@ class Tracker:
         for key in ROLL_NUMBERS:
             if key in data:
                 blank = data[key] in (None, "")
-                out[key] = None if blank else number(data[key], key.replace("_g", " weight"))
+                out[key] = None if blank else number(data[key], HEAT.get(key, key.replace("_g", " weight")),
+                                                     high=500 if key in HEAT else 100000)
+        if "temps" in data:
+            out["temps"] = json.dumps(speed_temps(data["temps"]))
+        if out.get("bed") and out.get("bed_max") and out["bed"] > out["bed_max"]:
+            raise Problem("The highest bed temp is lower than the bed temp.")
         if "hex" in out:
             h = out["hex"]
             if len(h) != 7 or h[0] != "#" or any(c not in "0123456789abcdefABCDEF" for c in h[1:]):
                 raise Problem("Pick a color.")
         if "full_g" in out and not out["full_g"]:
-            raise Problem("Enter how many grams a full roll holds.")
+            raise Problem("Enter how many grams it holds when full.")
         if "low_g" in out and out["low_g"] is None:
             out["low_g"] = 150
         return out
@@ -134,14 +179,19 @@ class Tracker:
         now = now or time.time()
         with self.atomic():
             f = self._fields(data)
-            f.setdefault("full_g", 1000)
+            sample = bool(data.get("sample"))
+            f.setdefault("full_g", 10 if sample else 1000)
+            if sample:
+                f.setdefault("low_g", 0)
             f["created"] = now
+            f["number"] = self.next_number(sample)
             left = data.get("left")
             left = f["full_g"] if left in (None, "") else number(left, "Grams on the roll")
-            n = self.run(f"INSERT INTO rolls({','.join(f)}) VALUES({','.join('?' * len(f))})",
+            n = f["number"]
+            self.run(f"INSERT INTO rolls({','.join(f)}) VALUES({','.join('?' * len(f))})",
                          *f.values())
-            self.run("INSERT INTO changes(roll,ts,delta,kind,note) VALUES(?,?,?,'start','Roll added')",
-                     n, now, left)
+            self.run("INSERT INTO changes(roll,ts,delta,kind,note) VALUES(?,?,?,'start',?)",
+                     n, now, left, "Sample added" if sample else "Roll added")
             if slot:
                 self.assign(slot, n)
             return n
@@ -183,6 +233,30 @@ class Tracker:
                 raise Problem("This roll is on the printer. Take it off its slot first.")
             self.run("UPDATE rolls SET finished=? WHERE number=?",
                      time.time() if finished else None, n)
+
+    def delete_roll(self, n):
+        """Take a roll off every list. Its row stays under a hidden number, so past prints keep their cost."""
+        with self.atomic():
+            n = self.roll(n)["number"]
+            job = self.open_job()
+            if job and (self.one("SELECT 1 FROM slots WHERE roll=?", n)
+                        or self.one("SELECT 1 FROM uses WHERE job=? AND roll=?", job["id"], n)):
+                raise Problem("This roll is on the printer during a print. Delete it when the print ends.")
+            self.run("UPDATE slots SET roll=NULL, ask=present WHERE roll=?", n)
+            self.run("UPDATE slots SET prev=NULL WHERE prev=?", n)
+            self.run("UPDATE rolls SET deleted=? WHERE number=?", time.time(), n)
+            self._free_number(n)
+
+    def _free_number(self, n):
+        """Move a deleted roll and its prints below zero, so a new roll can have its number."""
+        hidden = min(0, self.one("SELECT MIN(number) m FROM rolls")["m"]) - 1
+        self.run("UPDATE rolls SET number=?, was=? WHERE number=?", hidden, n, n)
+        for table in ("changes", "uses"):
+            self.run(f"UPDATE {table} SET roll=? WHERE roll=?", hidden, n)
+
+    def next_number(self, sample=False):
+        low, high = (SAMPLES, 2**31) if sample else (0, SAMPLES)
+        return self.one("SELECT COALESCE(MAX(number),?) m FROM rolls WHERE number>? AND number<=?", low, low, high)["m"] + 1
 
     # ---------- slots ----------
     def assign(self, slot, n):
@@ -427,10 +501,13 @@ class Tracker:
             slots = self.rows("SELECT * FROM slots ORDER BY slot")
             where = {s["roll"]: s["slot"] for s in slots if s["roll"]}
             for r in rolls:
+                r["temps"] = json.loads(r["temps"] or "[]")
                 r["left"] = round(self.left(r["number"]), 1)
                 r["slot"] = where.get(r["number"])
                 r["low"] = not r["finished"] and r["left"] <= (r["low_g"] or 0)
             price = {r["number"]: (r["price"] or 0) / r["full_g"] for r in rolls}
+            gone = {r["number"]: r["was"] for r in rolls if r["deleted"]}
+            rolls = [r for r in rolls if not r["deleted"]]
             jobs = self.rows("SELECT * FROM jobs ORDER BY id DESC LIMIT 300")
             uses = {}
             for u in self.rows("SELECT * FROM uses ORDER BY id"):
@@ -453,13 +530,13 @@ class Tracker:
                     n = next((s["roll"] for s in slots if s["slot"] == int(slot)), None)
                     if n and current["shared"]:
                         if rest > left[n]:
-                            warnings.append(f"Roll {n} may run out. It has {max(0, left[n]):.0f} g left and this "
+                            warnings.append(f"{name(n)} may run out. It has {max(0, left[n]):.0f} g left and this "
                                             f"print needs about {rest:.0f} g more across all its colors.")
                     elif n and need > left[n]:
-                        warnings.append(f"Roll {n} has {max(0, left[n]):.0f} g left and this print "
+                        warnings.append(f"{name(n)} has {max(0, left[n]):.0f} g left and this print "
                                         f"still needs about {need:.0f} g. Have another roll ready.")
-            return {"rolls": rolls, "slots": slots, "jobs": jobs, "warnings": warnings,
-                    "changes": self.rows("SELECT * FROM changes ORDER BY id DESC")}
+            return {"rolls": rolls, "next": self.next_number(), "next_sample": self.next_number(True), "gone": gone, "slots": slots, "jobs": jobs, "warnings": warnings,
+                    "changes": self.rows("SELECT * FROM changes WHERE roll>0 ORDER BY id DESC")}
 
 
 class _Atomic:
