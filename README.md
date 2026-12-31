@@ -6,12 +6,25 @@ Filament Tracker adds a Filament tab to OrcaSlicer for the Flashforge Creator 5 
 
 ## What it does
 
-- **Asks when you load a roll.** Is it new, or one you've used before? New rolls get the next number. For a used roll, type its number.
+- **Asks when you load a roll.** Is it new, or does it already have a number? New rolls get the next number. For one you've used before, type its number.
+- **Tracks samples too.** They get their own numbers (S1, S2, S3), so they don't use up roll numbers.
 - **Subtracts every print.** Finished prints use the sliced weight when the printer knows it (`.gcode.3mf` files). Plain `.gcode` files and stopped prints use the printer's own filament counter.
 - **Handles a roll change in the middle of a print** by splitting the filament between the two rolls.
 - **Warns you** when a roll is low, or won't last through the current print.
 - **Will it fit?** checks the files on your printer against the rolls you have loaded.
-- **Keeps the details:** brand, material, color, price, temperatures, drying date, notes, history and cost per print.
+- **Keeps the details:** brand, material, color, price, drying date, notes, history and cost per print.
+- **Keeps the label's temperatures:** nozzle temps for each print speed, the bed temp range, and how much heat the spool can take.
+- **Pick the material from a list** of 88 types, or type in your own.
+- **Delete** a roll or sample you added by mistake. Your past prints stay in the history.
+
+## New in 1.1.0
+
+- Nozzle temps by print speed, a bed temp range and a spool heat limit for each roll.
+- A material list to pick from.
+- Samples, with their own numbers.
+- A delete button.
+
+Updating keeps your saved rolls, weights and prints.
 
 ## Install it
 

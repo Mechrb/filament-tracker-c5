@@ -6,7 +6,7 @@
 # name = "Filament Tracker for Creator 5 Pro"
 # description = "Numbered filament rolls for the Flashforge Creator 5 Pro. Shows what is left on each roll after every print."
 # author = "Mechrb79"
-# version = "1.0.0"
+# version = "1.1.0"
 # ///
 """Filament Tracker for the Flashforge Creator 5 Pro.
 
@@ -32,7 +32,7 @@ import uuid
 
 import orca
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 POLL_SECONDS = 5
 
 # ==================== rolls and prints ====================
@@ -43,7 +43,12 @@ HOLD = {"busy", "calibrate_doing", "canceling", "cancelling", "error"}
 DENSITY = {"PLA": 1.24, "PETG": 1.27, "ABS": 1.04, "ASA": 1.07, "TPU": 1.21,
            "PC": 1.20, "PA": 1.14, "PVA": 1.23, "HIPS": 1.04}
 ROLL_TEXT = ("brand", "material", "color", "hex", "dried", "notes")
-ROLL_NUMBERS = ("full_g", "spool_g", "price", "nozzle", "bed", "low_g")
+ROLL_NUMBERS = ("full_g", "spool_g", "price", "nozzle", "bed", "bed_max", "spool_max", "low_g")
+HEAT = {"nozzle": "Nozzle temp", "bed": "Bed temp", "bed_max": "Highest bed temp", "spool_max": "Spool heat limit"}
+# Columns added after 1.0.0. Older data gets them the first time it is opened.
+ADDED = (("jobs", "shared", "INTEGER DEFAULT 0"), ("rolls", "temps", "TEXT DEFAULT '[]'"),
+         ("rolls", "bed_max", "REAL"), ("rolls", "spool_max", "REAL"), ("rolls", "deleted", "REAL"), ("rolls", "was", "INTEGER"))
+SAMPLES = 1_000_000  # samples are numbered from here, and shown as S1, S2, so they never use up roll numbers
 GAP_SECONDS = 120
 MISSED_METERS = 1.0
 
@@ -52,7 +57,8 @@ CREATE TABLE IF NOT EXISTS rolls(
   number INTEGER PRIMARY KEY AUTOINCREMENT, brand TEXT DEFAULT '', material TEXT DEFAULT 'PLA',
   color TEXT DEFAULT '', hex TEXT DEFAULT '#888888', dried TEXT DEFAULT '', notes TEXT DEFAULT '',
   full_g REAL DEFAULT 1000, spool_g REAL, price REAL, nozzle REAL, bed REAL, low_g REAL DEFAULT 150,
-  created REAL, finished REAL);
+  created REAL, finished REAL, temps TEXT DEFAULT '[]', bed_max REAL, spool_max REAL,
+  deleted REAL, was INTEGER);
 CREATE TABLE IF NOT EXISTS changes(
   id INTEGER PRIMARY KEY, roll INTEGER, ts REAL, delta REAL, kind TEXT, note TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS slots(
@@ -77,6 +83,14 @@ class Shared(dict):
     every color, so the split comes from which slot is active while filament is used."""
 
 
+def tag(n):
+    return f"S{n - SAMPLES}" if n > SAMPLES else str(n)
+
+
+def name(n):
+    return ("Sample " if n > SAMPLES else "Roll ") + tag(n)
+
+
 def grams_per_meter(material):
     base = (material or "PLA").upper()
     density = next((d for name, d in DENSITY.items() if base.startswith(name)), 1.24)
@@ -93,14 +107,39 @@ def number(value, label, low=0, high=100000):
     return value
 
 
+def speed_temps(rows):
+    """Nozzle temps by print speed, as filament labels list them: [mm/s from, to, °C from, to]."""
+    if not isinstance(rows, (list, tuple)) or len(rows) > 12:
+        raise Problem("Enter up to 12 speed ranges.")
+    out = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) != 4:
+            raise Problem("Fill in the speeds and temps for each speed range.")
+        slow, fast, cool, hot = (None if v in (None, "") else v for v in row)
+        if slow is fast is cool is hot is None:
+            continue
+        slow = number(0 if slow is None else slow, "Print speed", 0, 2000)
+        fast = number(fast, "The top speed in each range", 0, 2000)
+        cool = number(cool, "The nozzle temp for each speed range", 0, 500)
+        hot = cool if hot is None else number(hot, "Nozzle temp", 0, 500)
+        if slow > fast or cool > hot:
+            raise Problem("In each speed range, put the lower number first.")
+        out.append([slow, fast, cool, hot])
+    return sorted(out)
+
+
 class Tracker:
     def __init__(self, path):
         self.lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
-        if "shared" not in [r["name"] for r in self.rows("PRAGMA table_info(jobs)")]:
-            self.run("ALTER TABLE jobs ADD COLUMN shared INTEGER DEFAULT 0")
+        for table, column, kind in ADDED:
+            if column not in [r["name"] for r in self.rows(f"PRAGMA table_info({table})")]:
+                self.run(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        with self.atomic():
+            for r in self.rows("SELECT number FROM rolls WHERE deleted IS NOT NULL AND number>0"):
+                self._free_number(r["number"])
         self.absent = {}
         self.on = 0  # the slot last seen printing; the printer reports 0 during a color change
 
@@ -127,12 +166,13 @@ class Tracker:
 
     def roll(self, n):
         try:
-            n = int(str(n).strip().lstrip("#"))
+            text = str(n).strip().lstrip("#").upper()
+            n = SAMPLES + int(text[1:]) if text[:1] == "S" and text[1:].isdecimal() else int(text)
         except ValueError:
-            raise Problem("Enter the roll number, such as 3.") from None
-        row = self.one("SELECT * FROM rolls WHERE number=?", n) if 0 < n < 2**31 else None
+            raise Problem("Enter the number on the label, such as 3, or S3 for a sample.") from None
+        row = self.one("SELECT * FROM rolls WHERE number=? AND deleted IS NULL", n) if 0 < n < 2**31 else None
         if not row:
-            raise Problem(f"There is no roll {n}. Check the number on the label.")
+            raise Problem(f"There is no {name(n).lower() if n <= SAMPLES else 'sample ' + tag(n)}. Check the number on the label.")
         return row
 
     def left(self, n):
@@ -150,13 +190,18 @@ class Tracker:
         for key in ROLL_NUMBERS:
             if key in data:
                 blank = data[key] in (None, "")
-                out[key] = None if blank else number(data[key], key.replace("_g", " weight"))
+                out[key] = None if blank else number(data[key], HEAT.get(key, key.replace("_g", " weight")),
+                                                     high=500 if key in HEAT else 100000)
+        if "temps" in data:
+            out["temps"] = json.dumps(speed_temps(data["temps"]))
+        if out.get("bed") and out.get("bed_max") and out["bed"] > out["bed_max"]:
+            raise Problem("The highest bed temp is lower than the bed temp.")
         if "hex" in out:
             h = out["hex"]
             if len(h) != 7 or h[0] != "#" or any(c not in "0123456789abcdefABCDEF" for c in h[1:]):
                 raise Problem("Pick a color.")
         if "full_g" in out and not out["full_g"]:
-            raise Problem("Enter how many grams a full roll holds.")
+            raise Problem("Enter how many grams it holds when full.")
         if "low_g" in out and out["low_g"] is None:
             out["low_g"] = 150
         return out
@@ -165,14 +210,19 @@ class Tracker:
         now = now or time.time()
         with self.atomic():
             f = self._fields(data)
-            f.setdefault("full_g", 1000)
+            sample = bool(data.get("sample"))
+            f.setdefault("full_g", 10 if sample else 1000)
+            if sample:
+                f.setdefault("low_g", 0)
             f["created"] = now
+            f["number"] = self.next_number(sample)
             left = data.get("left")
             left = f["full_g"] if left in (None, "") else number(left, "Grams on the roll")
-            n = self.run(f"INSERT INTO rolls({','.join(f)}) VALUES({','.join('?' * len(f))})",
+            n = f["number"]
+            self.run(f"INSERT INTO rolls({','.join(f)}) VALUES({','.join('?' * len(f))})",
                          *f.values())
-            self.run("INSERT INTO changes(roll,ts,delta,kind,note) VALUES(?,?,?,'start','Roll added')",
-                     n, now, left)
+            self.run("INSERT INTO changes(roll,ts,delta,kind,note) VALUES(?,?,?,'start',?)",
+                     n, now, left, "Sample added" if sample else "Roll added")
             if slot:
                 self.assign(slot, n)
             return n
@@ -214,6 +264,30 @@ class Tracker:
                 raise Problem("This roll is on the printer. Take it off its slot first.")
             self.run("UPDATE rolls SET finished=? WHERE number=?",
                      time.time() if finished else None, n)
+
+    def delete_roll(self, n):
+        """Take a roll off every list. Its row stays under a hidden number, so past prints keep their cost."""
+        with self.atomic():
+            n = self.roll(n)["number"]
+            job = self.open_job()
+            if job and (self.one("SELECT 1 FROM slots WHERE roll=?", n)
+                        or self.one("SELECT 1 FROM uses WHERE job=? AND roll=?", job["id"], n)):
+                raise Problem("This roll is on the printer during a print. Delete it when the print ends.")
+            self.run("UPDATE slots SET roll=NULL, ask=present WHERE roll=?", n)
+            self.run("UPDATE slots SET prev=NULL WHERE prev=?", n)
+            self.run("UPDATE rolls SET deleted=? WHERE number=?", time.time(), n)
+            self._free_number(n)
+
+    def _free_number(self, n):
+        """Move a deleted roll and its prints below zero, so a new roll can have its number."""
+        hidden = min(0, self.one("SELECT MIN(number) m FROM rolls")["m"]) - 1
+        self.run("UPDATE rolls SET number=?, was=? WHERE number=?", hidden, n, n)
+        for table in ("changes", "uses"):
+            self.run(f"UPDATE {table} SET roll=? WHERE roll=?", hidden, n)
+
+    def next_number(self, sample=False):
+        low, high = (SAMPLES, 2**31) if sample else (0, SAMPLES)
+        return self.one("SELECT COALESCE(MAX(number),?) m FROM rolls WHERE number>? AND number<=?", low, low, high)["m"] + 1
 
     # ---------- slots ----------
     def assign(self, slot, n):
@@ -458,10 +532,13 @@ class Tracker:
             slots = self.rows("SELECT * FROM slots ORDER BY slot")
             where = {s["roll"]: s["slot"] for s in slots if s["roll"]}
             for r in rolls:
+                r["temps"] = json.loads(r["temps"] or "[]")
                 r["left"] = round(self.left(r["number"]), 1)
                 r["slot"] = where.get(r["number"])
                 r["low"] = not r["finished"] and r["left"] <= (r["low_g"] or 0)
             price = {r["number"]: (r["price"] or 0) / r["full_g"] for r in rolls}
+            gone = {r["number"]: r["was"] for r in rolls if r["deleted"]}
+            rolls = [r for r in rolls if not r["deleted"]]
             jobs = self.rows("SELECT * FROM jobs ORDER BY id DESC LIMIT 300")
             uses = {}
             for u in self.rows("SELECT * FROM uses ORDER BY id"):
@@ -484,13 +561,13 @@ class Tracker:
                     n = next((s["roll"] for s in slots if s["slot"] == int(slot)), None)
                     if n and current["shared"]:
                         if rest > left[n]:
-                            warnings.append(f"Roll {n} may run out. It has {max(0, left[n]):.0f} g left and this "
+                            warnings.append(f"{name(n)} may run out. It has {max(0, left[n]):.0f} g left and this "
                                             f"print needs about {rest:.0f} g more across all its colors.")
                     elif n and need > left[n]:
-                        warnings.append(f"Roll {n} has {max(0, left[n]):.0f} g left and this print "
+                        warnings.append(f"{name(n)} has {max(0, left[n]):.0f} g left and this print "
                                         f"still needs about {need:.0f} g. Have another roll ready.")
-            return {"rolls": rolls, "slots": slots, "jobs": jobs, "warnings": warnings,
-                    "changes": self.rows("SELECT * FROM changes ORDER BY id DESC")}
+            return {"rolls": rolls, "next": self.next_number(), "next_sample": self.next_number(True), "gone": gone, "slots": slots, "jobs": jobs, "warnings": warnings,
+                    "changes": self.rows("SELECT * FROM changes WHERE roll>0 ORDER BY id DESC")}
 
 
 class _Atomic:
@@ -742,7 +819,7 @@ class Service:
         return {**view, "printer": self.live, "files": self.printer.files if self.printer else [],
                 # The serial number and access code never go back to the page, so screenshots are safe.
                 "setup": {"ready": bool(self.printer), "host": saved.get("host", ""), "neighbour": os.path.exists(self.neighbour()),
-                          "desktop": not view["rolls"] and os.path.exists(self.desktop_version())},
+                          "desktop": not view["rolls"] and not view["gone"] and os.path.exists(self.desktop_version())},
                 "version": VERSION}
 
     def connect(self, c):
@@ -780,8 +857,8 @@ class Service:
 
     def bring_in(self):
         """Copy rolls and prints from the stand-alone Filament Tracker."""
-        if self.tracker.view()["rolls"]:
-            raise Problem("There are already rolls here, so nothing was copied.")
+        if self.tracker.one("SELECT 1 FROM rolls"):
+            raise Problem("There have already been rolls here, so nothing was copied.")
         copy = os.path.join(self.home, "import.db")
         try:
             with open(self.desktop_version(), "rb") as src, open(copy, "wb") as dst:
@@ -819,11 +896,14 @@ class Service:
             with open(os.path.join(folder, name), "x", encoding="utf-8-sig", newline="") as f:
                 w = csv.writer(f)
                 w.writerow(["Roll", "Brand", "Material", "Color", "Grams left", "Full roll g", "Slot",
-                            "Price", "Nozzle C", "Bed C", "Last dried", "Finished", "Notes"])
+                            "Price", "Nozzle C", "Nozzle C by speed", "Bed C", "Bed max C",
+                            "Spool limit C", "Last dried", "Finished", "Notes"])
                 for r in self.tracker.view()["rolls"]:
                     w.writerow([safe(v) for v in (
-                        r["number"], r["brand"], r["material"], r["color"], r["left"], r["full_g"],
-                        r["slot"] or "", r["price"], r["nozzle"], r["bed"], r["dried"],
+                        tag(r["number"]), r["brand"], r["material"], r["color"], r["left"], r["full_g"],
+                        r["slot"] or "", r["price"], r["nozzle"],
+                        "; ".join(f"{c:g}-{d:g} at {a:g}-{b:g} mm/s" for a, b, c, d in r["temps"]),
+                        r["bed"], r["bed_max"], r["spool_max"], r["dried"],
                         "yes" if r["finished"] else "", r["notes"])])
         except OSError:
             raise Problem("The spreadsheet was not saved. If OrcaSlicer asked for permission, "
@@ -853,6 +933,8 @@ class Service:
             t.log_use(b.get("roll"), b.get("grams"), b.get("note"))
         elif path == "roll/finish":
             t.finish_roll(b.get("roll"), bool(b.get("finished")))
+        elif path == "roll/delete":
+            t.delete_roll(b.get("roll"))
         elif path == "use/move":
             t.move_use(b.get("use"), b.get("roll"))
         elif path == "use/grams":
@@ -1002,6 +1084,7 @@ dialog::backdrop{background:rgba(15,28,36,.6)}
 .choice button{padding:1.3rem 1rem;font-size:1.2rem}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:14px 0}
 .wide{grid-column:1/-1}
+.speed{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px} .speed input{width:5.2rem}
 .big{font:600 2.4rem/1 Bahnschrift,sans-serif;max-width:170px;text-align:center}
 .row{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;align-items:center}
 .head{display:flex;gap:18px;align-items:center} .head svg{width:120px;flex:none}
@@ -1040,6 +1123,10 @@ const okHex=c=>/^#[0-9a-f]{6}$/i.test(c||"")?c:"#888888";
 const dot=c=>h("span",{class:"dot",style:"background:"+okHex(c)});
 const title=r=>[r.brand,r.color,r.material].filter(Boolean).join(" ")||"No details yet";
 const byNo=n=>S.rolls.find(r=>r.number===n);
+// Samples are kept from a million up and shown as S1, S2, so they never use up roll numbers.
+const SAMPLES=1e6,isSample=n=>n>SAMPLES,tag=n=>isSample(n)?"S"+(n-SAMPLES):String(n);
+const kind=n=>isSample(n)?"sample":"roll",low=n=>kind(n)+" "+tag(n),name=n=>(isSample(n)?"Sample ":"Roll ")+tag(n);
+const toNo=t=>{const m=/^#?\s*(s?)\s*(\d+)$/i.exec(String(t).trim());return m?+m[2]+(m[1]?SAMPLES:0):NaN};
 const niceFile=f=>f.replace(/(\.gcode)?(\.3mf)?$/i,"").replace(/_/g," ");
 const dur=s=>{const m=Math.round(s/60);return m<60?m+" min":Math.floor(m/60)+" h "+m%60+" min"};
 let S=null,first=true,tab="Rolls",find="",showDone=false;
@@ -1058,6 +1145,7 @@ const closeBtn=t=>h("button",{class:"quiet",type:"button",onclick:close},t||"Can
 
 // The wound filament shrinks toward the hub the way it does on a real spool.
 function spool(num,frac,color,note){
+  if(typeof num==="number")num=tag(num);
   const NS="http://www.w3.org/2000/svg",s=document.createElementNS(NS,"svg");
   s.setAttribute("viewBox","0 0 200 200");s.setAttribute("role","img");s.setAttribute("aria-label",note);
   const add=(t,a,txt)=>{const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;s.append(e)};
@@ -1076,7 +1164,7 @@ function rack(){
   $("#rack").replaceChildren(...S.slots.map(s=>{
     const r=s.roll&&byNo(s.roll);
     if(r)return h("div",{class:"slot"},h("div",{class:"soft"},"Slot "+s.slot),
-      spool(r.number,r.left/r.full_g,r.hex,`Roll ${r.number}, ${g(r.left)} left`),
+      spool(r.number,r.left/r.full_g,r.hex,`${name(r.number)}, ${g(r.left)} left`),
       h("div",{class:"g"},g(r.left)),h("p",{},title(r)),r.low&&h("p",{class:"bad"},"Running low"),
       h("button",{class:"link",onclick:()=>rollDlg(r.number)},"Details"),"\u2003",
       h("button",{class:"link",onclick:act(async()=>{await post("slot/ask",{slot:s.slot});askDlg(s.slot)})},"Swap roll"));
@@ -1092,33 +1180,33 @@ function askDlg(slot){
   const s=S.slots.find(x=>x.slot===slot),prev=s.prev&&byNo(s.prev);
   open(h("h2",{},`Which roll is in slot ${slot}?`),h("p",{class:"soft"},dot(s.hex),"The printer has this slot set to "+(s.material||"no material")+"."),
     h("div",{class:"choice"},
-      h("button",{onclick:()=>newDlg(slot)},"New roll"),
-      h("button",{onclick:()=>assignedDlg(slot)},"Assigned roll")),
-    prev&&h("p",{},h("button",{class:"link",onclick:act(async()=>{await post("slot/assign",{slot,roll:prev.number});next()})},`It's still roll ${prev.number}, ${title(prev)}`)),
+      h("button",{onclick:()=>newDlg(slot)},"New roll or sample"),
+      h("button",{onclick:()=>assignedDlg(slot)},"Already has a number")),
+    prev&&h("p",{},h("button",{class:"link",onclick:act(async()=>{await post("slot/assign",{slot,roll:prev.number});next()})},`It's still ${low(prev.number)}, ${title(prev)}`)),
     h("div",{class:"row"},closeBtn("Answer later")));
 }
 function next(){const s=S.slots.find(x=>x.ask);s?askDlg(s.slot):close()}
 function assignedDlg(slot){
   const s=S.slots.find(x=>x.slot===slot),out=h("div",{style:"min-height:130px;margin-top:14px"});
-  const inp=h("input",{class:"big",inputmode:"numeric",autocomplete:"off","aria-label":"Roll number",oninput:show});
+  const inp=h("input",{class:"big",autocomplete:"off","aria-label":"Roll number",oninput:show});
   function show(){
     $("#error").textContent="";
-    const n=parseInt(inp.value.replace("#",""),10),r=byNo(n);out.replaceChildren();
+    const n=toNo(inp.value),r=byNo(n);out.replaceChildren();
     if(!inp.value)return;
-    if(!r)return out.append(h("p",{},`There is no roll ${inp.value}. Check the number on the label.`));
-    const diff=s.material&&r.material&&s.material.toUpperCase().split(/[ -]/)[0]!==r.material.toUpperCase().split(/[ -]/)[0];
-    out.append(h("div",{class:"head"},spool(r.number,r.left/r.full_g,r.hex,"Roll "+r.number),h("div",{},h("strong",{},title(r)),h("div",{},g(r.left)+" left"),
-      r.slot&&r.slot!==slot&&h("div",{class:"bad"},`This roll is recorded in slot ${r.slot}. It will move here.`),
-      diff&&h("div",{class:"bad"},`This roll is ${r.material}, but the printer has the slot set to ${s.material}.`))));
+    if(!r)return out.append(h("p",{},`Nothing here has the number ${inp.value}. Check the label. Samples start with S, such as S1.`));
+    const diff=s.material&&r.material&&baseType(s.material)!==baseType(r.material);
+    out.append(h("div",{class:"head"},spool(r.number,r.left/r.full_g,r.hex,name(r.number)),h("div",{},h("strong",{},title(r)),h("div",{},g(r.left)+" left"),
+      r.slot&&r.slot!==slot&&h("div",{class:"bad"},`This ${kind(n)} is recorded in slot ${r.slot}. It will move here.`),
+      diff&&h("div",{class:"bad"},`This ${kind(n)} is ${r.material}, but the printer has the slot set to ${s.material}.`))));
   }
   open(h("form",{onsubmit:act(async()=>{await post("slot/assign",{slot,roll:inp.value});next()})},
-    h("h2",{},"What number is on the roll?"),h("div",{style:"margin-top:14px"},inp),out,
-    h("div",{class:"row"},h("button",{},"Load this roll"),h("button",{class:"quiet",type:"button",onclick:()=>askDlg(slot)},"Back"))));
+    h("h2",{},"What number is on the label?"),h("div",{style:"margin-top:14px"},inp),out,
+    h("div",{class:"row"},h("button",{},"Load it"),h("button",{class:"quiet",type:"button",onclick:()=>askDlg(slot)},"Back"))));
   inp.focus();
 }
-const FIELDS=[["brand","Brand","text"],["material","Material","text"],["color","Color name","text"],["hex","Color","color"],
+const FIELDS=[["brand","Brand","text"],["material","Material","pick"],["color","Color name","text"],["hex","Color","color"],
   ["full_g","Full roll holds (g)","number"],["left","Left on it now (g)","number"],["spool_g","Empty spool weighs (g)","number"],["price","Price paid ($)","number"],
-  ["nozzle","Nozzle temp (°C)","number"],["bed","Bed temp (°C)","number"],["low_g","Warn me at (g)","number"],["dried","Last dried","date"]];
+  ["nozzle","Nozzle temp (°C)","number"],["bed","Bed temp (°C)","number"],["bed_max","Highest bed temp (°C)","number"],["spool_max","Spool heat limit (°C)","number"],["low_g","Warn me at (g)","number"],["dried","Last dried","date"]];
 // A swatch to click and a box to type or paste a code into. Each updates the other.
 function hexField(value){
   const pick=h("input",{name:"hex",type:"color",value:okHex(value),"aria-label":"Pick a color"});
@@ -1133,28 +1221,80 @@ function hexField(value){
   pick.addEventListener("input",()=>{code.value=pick.value.toUpperCase();code.setCustomValidity("")});
   return h("div",{class:"hex"},h("span",{},"Color (hex code)"),h("div",{},pick,code));
 }
-function fields(v,skip){
-  return h("div",{class:"grid"},FIELDS.filter(f=>f[0]!==skip).map(([k,l,t])=>k==="hex"?hexField(v.hex):h("label",{},h("span",{},l),
-    h("input",{name:k,type:t,value:v[k]??"",min:t==="number"?0:null,step:t==="number"?"any":null,list:k==="brand"||k==="material"?"l-"+k:null}))),
-    h("label",{class:"wide"},h("span",{},"Notes"),Object.assign(h("textarea",{name:"notes",rows:2}),{value:v.notes||""})),
-    ["brand","material"].map(k=>h("datalist",{id:"l-"+k},[...new Set([...S.rolls.map(r=>r[k]),...(k==="material"?["PLA","PETG","ABS","ASA","TPU"]:[])])].filter(Boolean).map(x=>h("option",{value:x})))));
+// Every type OrcaSlicer 2.5.4 knows, plus names shops commonly use.
+const MATERIALS={
+  "PLA":"PLA,PLA+,PLA Matte,PLA Silk,PLA High Speed,PLA Wood,PLA Glow,PLA-CF,PLA-AERO",
+  "PETG and PET":"PETG,PETG Matte,PETG High Speed,PETG-CF,PETG-GF,PCTG,PET,PET-CF,PET-GF,CoPE",
+  "ABS and ASA":"ABS,ABS-CF,ABS-GF,ASA,ASA-CF,ASA-GF,ASA-AERO",
+  "Flexible":"TPU,TPU High Speed,TPE,TPS,PEBA,FLEX,EVA,SBS",
+  "Support":"PVA,BVOH,HIPS",
+  "Nylon":"PA,PA-CF,PA-GF,PA6,PA6-CF,PA6-GF,PA11,PA11-CF,PA11-GF,PA12,PA12-CF,PA12-GF,PAHT,PAHT-CF,PAHT-GF,PPA,PPA-CF,PPA-GF",
+  "Polycarbonate":"PC,PC-ABS,PC-CF,PC-PBT",
+  "PP and PE":"PP,PP-CF,PP-GF,PE,PE-CF,PE-GF",
+  "Very high temperature":"PPS,PPS-CF,PPSU,PSU,PES,PEEK,PEEK-CF,PEEK-GF,PEKK,PEKK-CF,PEI-1010,PEI-1010-CF,PEI-1010-GF,PEI-9085,PEI-9085-CF,PEI-9085-GF,PI,TPI",
+  "Less common":"PCL,PHA,POM,PVB,PVDF"
+};
+const baseType=m=>(m||"").toUpperCase().split(/[^A-Z0-9]/)[0];
+function materialField(value){
+  value=value||"";
+  const all=Object.values(MATERIALS).flatMap(t=>t.split(",")),known=all.find(m=>m.toUpperCase()===value.toUpperCase());
+  // Names already on a roll or sent by the printer stay available, even if they aren't in the list.
+  const mine=[...new Set([...S.rolls.map(r=>r.material),known?"":value])].filter(m=>m&&!all.includes(m));
+  const opt=m=>h("option",{value:m,selected:m===(known||value)},m);
+  const own=h("input",{type:"text",maxlength:80,placeholder:"Type the material","aria-label":"Material name",style:"margin-top:6px",hidden:true});
+  const pick=h("select",{name:"material",onchange:()=>{
+      const other=pick.value==="other:";own.hidden=!other;own.required=other;
+      if(other){pick.removeAttribute("name");own.name="material";own.focus()}else{pick.name="material";own.removeAttribute("name")}
+    }},!value&&h("option",{value:"",selected:true},"Not set"),mine.length>0&&h("optgroup",{label:"Yours"},mine.map(opt)),
+    Object.entries(MATERIALS).map(([k,t])=>h("optgroup",{label:k},t.split(",").map(opt))),h("option",{value:"other:"},"Not listed, type it in"));
+  return h("div",{},h("label",{},h("span",{},"Material"),pick),own);
 }
-const read=f=>Object.fromEntries(new FormData(f));
-function newDlg(slot,like){
-  const s=slot&&S.slots.find(x=>x.slot===slot),num=Math.max(0,...S.rolls.map(r=>r.number))+1;
-  const v=like?{...like,left:like.full_g,dried:""}:{material:s?.material||"PLA",hex:okHex(s?.hex).toLowerCase(),full_g:1000,left:1000,low_g:150};
+// Fast-printing filament needs a hotter nozzle, so its label lists a temp range for each speed range.
+const span=(a,b)=>a===b?`${a}`:`${a}–${b}`;
+function speedField(temps){
+  const list=h("div",{}),add=(t=[])=>{
+    const box=(i,l)=>h("input",{type:"number",min:0,step:"any",value:t[i]??"","aria-label":l});
+    const row=h("div",{class:"speed"},box(0,"Speed from, mm/s"),"to",box(1,"Speed to, mm/s"),"mm/s:",box(2,"Nozzle temp from, °C"),"to",box(3,"Nozzle temp to, °C"),"°C",
+      h("button",{class:"link",type:"button",onclick:()=>row.remove()},"Remove"));
+    list.append(row);return row;
+  };
+  (temps||[]).forEach(t=>add(t));
+  return h("div",{class:"wide speeds",role:"group","aria-label":"Nozzle temp by print speed"},h("div",{style:"font-size:.92rem;margin-bottom:6px"},"Nozzle temp by print speed, if the label lists it"),list,
+    h("button",{class:"link",type:"button",onclick:()=>add().querySelector("input").focus()},"Add a speed range"));
+}
+const NOT_SAMPLE=["spool_g","spool_max","low_g"];
+function fields(v,skip,sample){
+  return h("div",{class:"grid"},FIELDS.filter(f=>f[0]!==skip&&!(sample&&NOT_SAMPLE.includes(f[0]))).map(f=>sample&&f[0]==="full_g"?[f[0],"Sample holds (g)",f[2]]:f).map(([k,l,t])=>k==="hex"?hexField(v.hex):k==="material"?materialField(v.material):h("label",{},h("span",{},l),
+    h("input",{name:k,type:t,value:v[k]??"",min:t==="number"?0:null,step:t==="number"?"any":null,list:k==="brand"?"l-brand":null}))),
+    speedField(v.temps),h("label",{class:"wide"},h("span",{},"Notes"),Object.assign(h("textarea",{name:"notes",rows:2}),{value:v.notes||""})),
+    h("datalist",{id:"l-brand"},[...new Set(S.rolls.map(r=>r.brand))].filter(Boolean).map(x=>h("option",{value:x}))));
+}
+const read=f=>{
+  const out=Object.fromEntries(new FormData(f)),s=f.querySelector(".speeds");
+  if(s)out.temps=[...s.querySelectorAll(".speed")].map(r=>[...r.querySelectorAll("input")].map(i=>i.value));
+  return out;
+};
+function newDlg(slot,like,draft){
+  const sample=draft?draft.sample:!!like&&isSample(like.number);
+  const s=slot&&S.slots.find(x=>x.slot===slot),num=sample?S.next_sample:S.next;
+  // Switching keeps what was typed, and swaps the weight only if it was still the usual one.
+  const change=to=>{if(to===sample)return;const f=read($("#box form")),usual=n=>+n===(sample?10:1000)?(to?10:1000):n;
+    newDlg(slot,null,{low_g:150,...f,full_g:usual(f.full_g),left:usual(f.left),sample:to})};
+  const kindBtn=(to,label)=>h("button",{type:"button",class:to===sample?"":"quiet","aria-pressed":String(to===sample),onclick:()=>change(to)},label);
+  const v=draft||(like?{...like,left:like.full_g,dried:""}:{material:s?.material||"PLA",hex:okHex(s?.hex).toLowerCase(),full_g:1000,left:1000,low_g:150});
   const job=S.jobs.find(j=>!j.ended),used=s&&job?job.uses.filter(u=>u.slot===slot&&!u.roll).reduce((a,u)=>a+u.g,0):0;
-  open(h("form",{onsubmit:async ev=>{ev.preventDefault();const f=read(ev.target);await act(async()=>{const r=await post("roll/new",{...f,slot:slot||null});doneDlg(r.number)})()}},
-    h("h2",{},`New roll, number ${num}`),
-    S.rolls.length>0&&h("label",{},h("span",{},"Copy details from a roll you already have"),h("select",{onchange:e=>newDlg(slot,byNo(+e.target.value))},h("option",{},"Start blank"),S.rolls.map(r=>h("option",{value:r.number,selected:like?.number===r.number},`${r.number}: ${title(r)}`)))),
-    fields(v),
-    used>.5&&h("p",{class:"soft"},`About ${g1(used)} has come off since this roll was loaded. Enter what was on it before that, and the ${g1(used)} is taken off for you.`),
-    h("div",{class:"row"},h("button",{},`Save as roll ${num}`),h("button",{class:"quiet",type:"button",onclick:()=>slot?askDlg(slot):close()},slot?"Back":"Cancel"))));
+  open(h("form",{onsubmit:async ev=>{ev.preventDefault();const f=read(ev.target);await act(async()=>{const r=await post("roll/new",{...f,sample,slot:slot||null});doneDlg(r.number)})()}},
+    h("h2",{},`New ${kind(num)}, number ${tag(num)}`),
+    h("div",{class:"row",style:"margin:0 0 14px",role:"group","aria-label":"Is this a roll or a sample?"},h("span",{},"Is this a roll or a sample?"),kindBtn(false,"Roll"),kindBtn(true,"Sample")),
+    S.rolls.length>0&&h("label",{},h("span",{},"Copy details from a roll you already have"),h("select",{onchange:e=>newDlg(slot,byNo(+e.target.value))},h("option",{},"Start blank"),S.rolls.map(r=>h("option",{value:r.number,selected:like?.number===r.number},`${tag(r.number)}: ${title(r)}`)))),
+    fields(v,null,sample),
+    used>.5&&h("p",{class:"soft"},`About ${g1(used)} has come off since this was loaded. Enter what was on it before that, and the ${g1(used)} is taken off for you.`),
+    h("div",{class:"row"},h("button",{},`Save as ${low(num)}`),h("button",{class:"quiet",type:"button",onclick:()=>slot?askDlg(slot):close()},slot?"Back":"Cancel"))));
 }
 function doneDlg(n){
   const r=byNo(n);
-  open(h("h2",{},`This is roll ${n}`),h("p",{},"Write this number on the spool. Enter it whenever you load this roll again."),
-    h("div",{class:"head"},spool(n,r.left/r.full_g,r.hex,"Roll "+n),h("div",{},h("strong",{},title(r)),h("div",{},g(r.left)+" left"))),
+  open(h("h2",{},`This is ${low(n)}`),h("p",{},`Write ${tag(n)} on the ${isSample(n)?"sample":"spool"}. Enter it whenever you load this ${kind(n)} again.`),
+    h("div",{class:"head"},spool(n,r.left/r.full_g,r.hex,name(n)),h("div",{},h("strong",{},title(r)),h("div",{},g(r.left)+" left"))),
     h("div",{class:"row"},h("button",{onclick:next},S.slots.some(s=>s.ask)?"Next slot":"Done"))); 
 }
 // ---- one roll, all its details ----
@@ -1163,27 +1303,37 @@ function rollDlg(n){
   const log=[...S.changes.filter(c=>c.roll===n).map(c=>({t:c.ts,what:c.note,d:c.delta})),
     ...S.jobs.filter(j=>!j.void).flatMap(j=>j.uses.filter(u=>u.roll===n).map(u=>({t:j.started,what:niceFile(j.file),d:-u.g})))].sort((a,b)=>b.t-a.t);
   const grams=h("input",{type:"number",min:0,step:"any",required:true,"aria-label":"Grams"}),scale=h("input",{type:"checkbox"});
-  open(h("div",{class:"head"},spool(n,r.left/r.full_g,r.hex,"Roll "+n),h("div",{},h("h2",{},"Roll "+n),h("div",{},title(r)),h("div",{class:r.low?"bad":""},`${g(r.left)} left of ${g(r.full_g)}`),
+  open(h("div",{class:"head"},spool(n,r.left/r.full_g,r.hex,name(n)),h("div",{},h("h2",{},name(n)),h("div",{},title(r)),h("div",{class:r.low?"bad":""},`${g(r.left)} left of ${g(r.full_g)}`),
       h("div",{class:"soft"},r.finished?"Finished":r.slot?"In slot "+r.slot:"On the shelf"))),
-    h("dl",{},val("Length left","about "+Math.max(0,Math.round(r.left/2.98))+" m (as PLA)"),val("Price",money(r.price)),val("Nozzle",r.nozzle&&r.nozzle+" °C"),val("Bed",r.bed&&r.bed+" °C"),
+    h("dl",{},val("Length left","about "+Math.max(0,Math.round(r.left/2.98))+" m (as PLA)"),val("Price",money(r.price)),val("Nozzle",r.nozzle&&r.nozzle+" °C"),val("Nozzle by speed",r.temps.length>0&&r.temps.map(([a,b,c,d])=>h("div",{},`${span(c,d)} °C at ${span(a,b)} mm/s`))),
+      val("Bed",(r.bed||r.bed_max)&&(r.bed&&r.bed_max?span(r.bed,r.bed_max):r.bed||"up to "+r.bed_max)+" °C"),
+      val("Spool heat limit",r.spool_max&&`Keep the spool below ${r.spool_max} °C, including in a dryer`),
       val("Empty spool",r.spool_g&&g(r.spool_g)),val("Last dried",r.dried),val("Added",when(r.created)),val("Notes",r.notes)),
     h("div",{class:"row"},h("button",{onclick:()=>editDlg(n)},"Edit details"),
-      !r.slot&&h("button",{class:"quiet",onclick:act(async()=>{await post("roll/finish",{roll:n,finished:!r.finished});rollDlg(n)})},r.finished?"Not finished after all":"Mark finished"),closeBtn("Close")),
+      !r.slot&&h("button",{class:"quiet",onclick:act(async()=>{await post("roll/finish",{roll:n,finished:!r.finished});rollDlg(n)})},r.finished?"Not finished after all":"Mark finished"),h("button",{class:"quiet",onclick:()=>deleteDlg(n)},"Delete "+kind(n)),closeBtn("Close")),
     h("h3",{},"Correct what's left"),
     h("form",{onsubmit:act(async()=>{await post("roll/weigh",{roll:n,grams:grams.value,on_scale:scale.checked});rollDlg(n)})},
       h("div",{class:"row",style:"margin-top:0"},h("div",{style:"width:130px"},grams),"grams",h("button",{class:"quiet"},"Save weight")),
       h("label",{style:"margin-top:8px"},scale," I weighed it with the spool on")),
     h("h3",{},"History"),h("div",{class:"scroll"},h("table",{},h("tbody",{},log.slice(0,100).map(x=>h("tr",{},h("td",{class:"soft"},when(x.t)),h("td",{},x.what),h("td",{class:"n"},(x.d<0?"−":"+")+g1(Math.abs(x.d)))))))));
 }
+function deleteDlg(n){
+  const r=byNo(n);
+  open(h("h2",{},`Delete ${low(n)}?`),h("div",{class:"head"},spool(n,r.left/r.full_g,r.hex,name(n)),h("div",{},h("strong",{},title(r)),h("div",{},g(r.left)+" left"))),
+    h("p",{},"Use this for one added by mistake or one you don't want to track. You can't undo it."),
+    h("p",{class:"soft"},`Prints that used it stay in your history. If ${tag(n)} is written on it, cross it out, because a new ${kind(n)} may get that number.`+(r.slot?` Slot ${r.slot} will ask which roll is loaded.`:"")),
+    h("div",{class:"row"},h("button",{style:"background:var(--bad);border-color:var(--bad);color:var(--sheet)",onclick:act(async()=>{await post("roll/delete",{roll:n});close()})},`Delete ${low(n)}`),
+      h("button",{class:"quiet",onclick:()=>rollDlg(n)},"Keep it")));
+}
 function editDlg(n){
   open(h("form",{onsubmit:async ev=>{ev.preventDefault();const f=read(ev.target);await act(async()=>{await post("roll/edit",{...f,roll:n});rollDlg(n)})()}},
-    h("h2",{},"Edit roll "+n),fields(byNo(n),"left"),h("div",{class:"row"},h("button",{},"Save details"),h("button",{type:"button",class:"quiet",onclick:()=>rollDlg(n)},"Back"))));
+    h("h2",{},"Edit "+low(n)),fields(byNo(n),"left",isSample(n)),h("div",{class:"row"},h("button",{},"Save details"),h("button",{type:"button",class:"quiet",onclick:()=>rollDlg(n)},"Back"))));
 }
 function useDlg(j,u){
-  const roll=h("input",{inputmode:"numeric",value:u.roll||"",required:true}),gr=h("input",{type:"number",min:0,step:"any",value:u.g.toFixed(1),disabled:!j.ended});
-  open(h("form",{onsubmit:act(async()=>{if(+roll.value!==u.roll)await post("use/move",{use:u.id,roll:roll.value});if(j.ended&&gr.value!==u.g.toFixed(1))await post("use/grams",{use:u.id,grams:gr.value});close()})},
+  const roll=h("input",{value:byNo(u.roll)?tag(u.roll):"",placeholder:u.roll<0?"Deleted":null,required:!(u.roll<0)}),gr=h("input",{type:"number",min:0,step:"any",value:u.g.toFixed(1),disabled:!j.ended});
+  open(h("form",{onsubmit:act(async()=>{if(roll.value&&toNo(roll.value)!==u.roll)await post("use/move",{use:u.id,roll:roll.value});if(j.ended&&gr.value!==u.g.toFixed(1))await post("use/grams",{use:u.id,grams:gr.value});close()})},
     h("h2",{},niceFile(j.file)),h("p",{class:"soft"},u.slot?"Filament from slot "+u.slot:"The slot isn't known"),
-    h("div",{class:"grid"},h("label",{},h("span",{},"Roll number"),roll),h("label",{},h("span",{},"Grams used"),gr)),
+    h("div",{class:"grid"},h("label",{},h("span",{},"Roll or sample number"),roll),h("label",{},h("span",{},"Grams used"),gr)),
     h("div",{class:"row"},h("button",{},"Save correction"),closeBtn())));
 }
 
@@ -1191,22 +1341,23 @@ function useDlg(j,u){
 const STATE={done:"Finished",stopped:"Stopped early",missed:"Tracker was closed",printing:"Printing now",paused:"Paused"};
 const tabs={
   "Rolls"(){
-    const list=S.rolls.filter(r=>(showDone||!r.finished)&&(`${r.number} ${title(r)} ${r.notes}`).toLowerCase().includes(find.toLowerCase()));
-    const inUse=S.rolls.filter(r=>!r.finished);
+    const list=S.rolls.filter(r=>(showDone||!r.finished)&&(`${name(r.number)} ${title(r)} ${r.notes}`).toLowerCase().includes(find.toLowerCase()));
+    const inUse=S.rolls.filter(r=>!r.finished&&!isSample(r.number)),bits=S.rolls.filter(r=>!r.finished&&isSample(r.number));
+    const sum=(l,k)=>l.length?`${l.length} ${k}${l.length===1?"":"s"}, ${g(l.reduce((a,r)=>a+Math.max(0,r.left),0))}`:"";
     return[h("div",{class:"bar"},h("input",{id:"find",type:"search",placeholder:"Find by number, color, brand","aria-label":"Find a roll",value:find,oninput:e=>{find=e.target.value;panel();const f=$("#find");f.focus();f.setSelectionRange(find.length,find.length)}}),
-        h("button",{onclick:()=>newDlg(null)},"Add a roll to the shelf"),h("button",{class:"quiet",onclick:act(async()=>{const r=await post("csv",{});open(h("h2",{},"Spreadsheet saved"),h("p",{},r.saved),h("div",{class:"row"},closeBtn("Close")))})},"Save as spreadsheet"),
+        h("button",{onclick:()=>newDlg(null)},"Add a roll or sample"),h("button",{class:"quiet",onclick:act(async()=>{const r=await post("csv",{});open(h("h2",{},"Spreadsheet saved"),h("p",{},r.saved),h("div",{class:"row"},closeBtn("Close")))})},"Save as spreadsheet"),
         h("label",{},h("input",{type:"checkbox",checked:showDone,onchange:e=>{showDone=e.target.checked;panel()}})," Show finished rolls")),
       list.length?h("div",{class:"scroll"},h("table",{},h("thead",{},h("tr",{},h("th",{class:"n"},"Roll"),h("th",{},"Filament"),h("th",{},"Where"),h("th",{class:"n"},"Left"),h("th",{},""))),
-        h("tbody",{},list.map(r=>h("tr",{},h("td",{class:"n"},h("strong",{},r.number)),h("td",{},dot(r.hex),title(r)),h("td",{},r.finished?"Finished":r.slot?"Slot "+r.slot:"Shelf"),
+        h("tbody",{},list.map(r=>h("tr",{},h("td",{class:"n"},h("strong",{},tag(r.number))),h("td",{},dot(r.hex),title(r)),h("td",{},r.finished?"Finished":r.slot?"Slot "+r.slot:"Shelf"),
           h("td",{class:"n"},g(r.left),r.low&&h("div",{class:"bad"},"Low")),h("td",{},h("button",{class:"link",onclick:()=>rollDlg(r.number)},"Details"))))))):
         h("p",{},S.rolls.length?"No rolls match.":"No rolls yet. Answer the question on each loaded slot above, or add rolls from your shelf."),
-      inUse.length>0&&h("p",{class:"soft"},`${inUse.length} ${inUse.length===1?"roll":"rolls"}, ${g(inUse.reduce((a,r)=>a+Math.max(0,r.left),0))} in total`)];
+      inUse.length+bits.length>0&&h("p",{class:"soft"},[sum(inUse,"roll"),sum(bits,"sample")].filter(Boolean).join(". "))];
   },
   "Prints"(){
     if(!S.jobs.length)return[h("p",{},"Prints appear here by themselves as the printer runs them.")];
     return[h("div",{class:"scroll"},h("table",{},h("thead",{},h("tr",{},h("th",{},"Print"),h("th",{},"Filament used"),h("th",{class:"n"},"Total"),h("th",{class:"n"},"Cost"),h("th",{},""))),
       h("tbody",{},S.jobs.map(j=>h("tr",{class:j.void?"void":""},h("td",{},niceFile(j.file),h("div",{class:"soft"},`${when(j.started)}. ${STATE[j.state]||j.state}`,!j.from_start&&j.state!=="missed"?". Tracked from part-way":"")),
-        h("td",{},j.uses.map(u=>h("div",{},u.roll?[dot(byNo(u.roll).hex),`Roll ${u.roll}: ${g1(u.g)} `]:h("span",{class:"bad"},`Which roll? ${g1(u.g)} `),!j.void&&h("button",{class:"link",onclick:()=>useDlg(j,u)},"Correct")))),
+        h("td",{},j.uses.map(u=>h("div",{},u.roll?[dot(byNo(u.roll)?.hex),`${byNo(u.roll)?name(u.roll):name(S.gone[u.roll])+" (deleted)"}: ${g1(u.g)} `]:h("span",{class:"bad"},`Which roll? ${g1(u.g)} `),!j.void&&h("button",{class:"link",onclick:()=>useDlg(j,u)},"Correct")))),
         h("td",{class:"n"},g1(j.g)),h("td",{class:"n"},money(j.cost)),
         h("td",{},j.ended&&h("button",{class:"link",onclick:act(()=>post("job/void",{job:j.id,void:!j.void}))},j.void?"Count it":"Don't count")))))))];
   },
@@ -1219,7 +1370,7 @@ const tabs={
           // Only the total is known: sure if every roll could do it alone, or if all of them together can't.
           const sum=on.reduce((a,r)=>a+Math.max(0,r?r.left:0),0);unknown=on.some(r=>!r||r.left<total);
           if(on.every(Boolean)&&sum<total)bad.push(`These rolls are ${g1(total-sum)} short`);
-        }else for(const[s,w]of p){const r=byNo(S.slots.find(x=>x.slot===+s)?.roll);if(!r)unknown=true;else if(r.left<w)bad.push(`Roll ${r.number} is ${g1(w-r.left)} short`)}
+        }else for(const[s,w]of p){const r=byNo(S.slots.find(x=>x.slot===+s)?.roll);if(!r)unknown=true;else if(r.left<w)bad.push(`${name(r.number)} is ${g1(w-r.left)} short`)}
         return h("tr",{},h("td",{},niceFile(f.name),f.secs>0&&h("div",{class:"soft"},dur(f.secs))),h("td",{},f.shared?`${g1(total)} in total from slots ${p.map(([s])=>s).join(", ")}`:p.length?p.map(([s,w])=>h("div",{},`${g1(w)} from slot ${s}`)):"The file doesn't say"),
           h("td",{class:bad.length?"bad":""},bad.length?bad.join(". "):unknown?"Can't tell yet":"Yes"));}))))];
   },
