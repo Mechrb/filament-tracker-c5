@@ -17,6 +17,12 @@ Filament Tracker adds a Filament tab to OrcaSlicer for the Flashforge Creator 5 
 - **Pick the material from a list** of 88 types, or type in your own.
 - **Delete** a roll or sample you added by mistake. Your past prints stay in the history.
 
+## New in 1.1.1
+
+- A print you cancel is always recorded as stopped, and takes off only what it used. Before, canceling near the end could count as a full print.
+- Printing the same file again after canceling it is counted in full.
+- Pressing Swap roll twice no longer leaves some filament without a roll.
+
 ## New in 1.1.0
 
 - Nozzle temps by print speed, a bed temp range and a spool heat limit for each roll.

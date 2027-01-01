@@ -152,7 +152,7 @@ function rack(){
       spool(r.number,r.left/r.full_g,r.hex,`${name(r.number)}, ${g(r.left)} left`),
       h("div",{class:"g"},g(r.left)),h("p",{},title(r)),r.low&&h("p",{class:"bad"},"Running low"),
       h("button",{class:"link",onclick:()=>rollDlg(r.number)},"Details"),"\u2003",
-      h("button",{class:"link",onclick:act(async()=>{await post("slot/ask",{slot:s.slot});askDlg(s.slot)})},"Swap roll"));
+      h("button",{class:"link",onclick:act(async()=>{await post("slot/ask",{slot:s.slot});if(S.slots.find(x=>x.slot===s.slot)?.ask)askDlg(s.slot)})},"Swap roll"));
     if(s.present)return h("div",{class:"slot asking"},h("div",{},"Slot "+s.slot),
       spool("?",1,s.hex,"Unknown roll"),h("p",{},"Which roll is this?"),h("p",{},s.material),
       h("button",{onclick:()=>askDlg(s.slot)},"Tell me the roll"));

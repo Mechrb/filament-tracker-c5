@@ -18,6 +18,7 @@ def reading(status="ready", meter=100.0, file="", progress=0, secs=0, off=(), co
 class Base(unittest.TestCase):
     def setUp(self):
         self.t = Tracker(":memory:")
+        self.addCleanup(self.t.db.close)
         self.now = 1000.0
         self.plans = {}
 
@@ -439,6 +440,197 @@ class SharedTotal(Base):
             t = Tracker(path)
             self.assertEqual((t.left(1), t.view()["jobs"][0]["shared"]), (77, 0))
             t.db.close()
+
+
+class Canceled(Base):
+    """Stopping a print on the printer's screen, at every stage."""
+
+    def stop(self, plan, meter, progress, secs=600, words=("canceling", "cancel"), **kw):
+        a, = self.load(1)
+        self.plans["x"] = plan
+        self.see(status="printing", file="x")
+        self.see(status="printing", file="x", meter=meter, progress=progress, secs=secs)
+        for word in words:
+            self.see(status=word, file="x", meter=meter, progress=progress, secs=secs, **kw)
+        self.see(status="ready", meter=meter)
+        job, = self.t.view()["jobs"]
+        return 500 - self.t.left(a), job
+
+    def test_stopped_near_the_end_is_not_counted_as_finished(self):
+        for progress in (.95, .995):
+            self.setUp()
+            used, job = self.stop({1: 100}, 100 + 95 / GPM, progress)
+            self.assertEqual(job["state"], "stopped")
+            self.assertAlmostEqual(used, 95)
+
+    def test_stopped_early_after_using_more_than_the_slicer_said(self):
+        used, job = self.stop({1: 10}, 100 + 14 / GPM, .7)
+        self.assertEqual(job["state"], "stopped")
+        self.assertAlmostEqual(used, 14)
+
+    def test_only_the_word_canceling_was_seen(self):
+        used, job = self.stop({1: 100}, 100 + 95 / GPM, .95, words=("canceling",))
+        self.assertEqual((job["state"], round(used, 6)), ("stopped", 95))
+
+    def test_stopped_before_any_filament(self):
+        used, job = self.stop({1: 100}, 100, 0, secs=0)
+        self.assertEqual((job["state"], used), ("stopped", 0))
+
+    def test_stopped_while_orca_was_closed(self):
+        a, = self.load(1)
+        self.plans["x"] = {1: 100}
+        self.see(status="printing", file="x")
+        self.see(status="printing", file="x", meter=102, progress=.06, secs=60)
+        self.see(dt=9999, status="cancel", file="x", meter=100 + 95 / GPM, progress=.95, secs=900)
+        self.assertAlmostEqual(self.t.left(a), 405)
+        self.assertEqual([j["state"] for j in self.t.view()["jobs"]], ["stopped"])
+
+    def test_filament_first_seen_while_canceling_goes_to_the_slot_that_printed(self):
+        a, = self.load(2)
+        self.see(status="printing", file="plain.gcode", active=2)
+        self.see(status="canceling", file="plain.gcode", active=2, meter=101)
+        self.see(status="cancel", file="plain.gcode", active=2, meter=101)
+        self.assertAlmostEqual(self.t.left(a), 500 - GPM)
+
+    def test_stopped_then_printed_again_in_full(self):
+        for stale in (0, .4):                      # the printer may still show the old progress at first
+            self.setUp()
+            used, _ = self.stop({1: 30}, 100 + 12 / GPM, .4)
+            self.assertAlmostEqual(used, 12)
+            m = 100 + 12 / GPM
+            self.see(status="heating", file="x", meter=m, progress=stale, secs=600 if stale else 0)
+            self.see(status="printing", file="x", meter=m, progress=0, secs=2)
+            self.see(status="printing", file="x", meter=m + 5, progress=.5, secs=300)
+            self.see(status="completed", file="x", meter=m + 9, progress=1, secs=700)
+            self.assertAlmostEqual(self.t.left(1), 500 - 12 - 30)
+            self.assertEqual([(j["state"], j["from_start"]) for j in self.t.view()["jobs"]], [("done", 1), ("stopped", 1)])
+
+    def test_stopped_while_paused_after_a_roll_change(self):
+        a, = self.load(1)
+        self.plans["x"] = {1: 60}
+        self.see(status="printing", file="x")
+        self.see(status="printing", file="x", meter=110, progress=.4, secs=60)
+        for off in ((1,), (1,), ()):
+            self.see(status="paused", file="x", meter=110, progress=.4, secs=60, off=off)
+        b = self.t.new_roll({}, slot=1)
+        self.see(status="printing", file="x", meter=112, progress=.5, secs=90)
+        self.see(status="cancel", file="x", meter=112, progress=.5, secs=95)
+        self.assertAlmostEqual(self.t.left(a), 500 - 10 * GPM)
+        self.assertAlmostEqual(self.t.left(b), 1000 - 2 * GPM)
+
+
+class SwappedByHand(Base):
+    """The Swap roll button: the printer noticed nothing, because the new roll has the same color and material."""
+
+    def half(self, plan):
+        a, = self.load(1)
+        self.plans["x"] = plan
+        self.see(status="printing", file="x")
+        self.see(status="printing", file="x", meter=110, progress=.4, secs=60)
+        return a
+
+    def test_in_the_middle_of_a_print_and_answered_late(self):
+        a = self.half({1: 25 * GPM})
+        self.now += 1
+        self.t.ask_again(1, self.now)
+        self.see(status="printing", file="x", meter=114, progress=.6, secs=90)
+        b = self.t.new_roll({}, slot=1)
+        self.see(status="printing", file="x", meter=120, progress=.8, secs=120)
+        self.see(status="completed", file="x", meter=125, progress=1, secs=150)
+        self.assertAlmostEqual(self.t.left(a), 500 - 10 * GPM)
+        self.assertAlmostEqual(self.t.left(b), 1000 - 15 * GPM)
+
+    def test_clicking_it_again_loses_nothing(self):
+        a = self.half({})
+        self.t.ask_again(1, self.now + 1)
+        self.see(status="printing", file="x", meter=114, progress=.6, secs=90)
+        self.t.ask_again(1, self.now + 1)          # a second window or a page that had not refreshed
+        self.see(status="printing", file="x", meter=116, progress=.7, secs=99)
+        b = self.t.new_roll({}, slot=1)
+        self.assertAlmostEqual(self.t.left(a), 500 - 10 * GPM)
+        self.assertAlmostEqual(self.t.left(b), 1000 - 6 * GPM)
+        self.assertEqual([u["roll"] for u in self.t.view()["jobs"][0]["uses"]], [a, b])
+
+    def test_it_was_the_same_roll_after_all(self):
+        a = self.half({})
+        self.t.ask_again(1, self.now + 1)
+        self.see(status="printing", file="x", meter=114, progress=.6, secs=90)
+        self.assertEqual(self.slot(1)["prev"], a)
+        self.t.assign(1, a)
+        self.assertAlmostEqual(self.t.left(a), 500 - 14 * GPM)
+
+    def test_clicked_first_then_changed_on_the_printer(self):
+        a, = self.load(1)
+        self.t.ask_again(1, self.now + 1)
+        b = self.t.new_roll({}, slot=1)
+        self.see(off=(1,)); self.see(off=(1,)); self.see()
+        self.assertEqual((self.slot(1)["ask"], self.slot(1)["prev"]), (1, b))
+        self.t.assign(1, b)
+        self.see()
+        self.assertEqual((self.slot(1)["roll"], self.slot(1)["ask"], self.t.left(a)), (b, 0, 500))
+
+    def test_clicked_just_after_the_roll_came_off(self):
+        a, = self.load(1)
+        self.see(off=(1,)); self.see(off=(1,))
+        self.t.ask_again(1, self.now + 1)
+        self.assertEqual((self.slot(1)["ask"], self.slot(1)["prev"]), (0, a))   # nothing is loaded, so nothing to ask
+
+    def test_between_prints(self):
+        a, = self.load(1)
+        self.t.ask_again(1, self.now + 1)
+        b = self.t.new_roll({}, slot=1)
+        self.plans["x"] = {1: 20}
+        self.see(status="printing", file="x")
+        self.see(status="completed", file="x", meter=107, progress=1, secs=99)
+        self.assertEqual((self.t.left(a), round(self.t.left(b), 6)), (500, 980))
+
+
+class SamplePrints(Base):
+    def setUp(self):
+        super().setUp()
+        self.see()
+        self.s = self.t.new_roll({"sample": True}, slot=1)
+
+    def test_a_finished_print_takes_the_sliced_weight(self):
+        self.plans["x"] = {1: 6}
+        self.see(status="printing", file="x")
+        self.assertEqual(self.t.view()["warnings"], [])
+        self.see(status="completed", file="x", meter=102, progress=1, secs=99)
+        self.assertAlmostEqual(self.t.left(self.s), 4)
+        self.assertFalse(self.t.view()["rolls"][0]["low"])
+
+    def test_it_runs_out_and_a_roll_finishes_the_print(self):
+        self.plans["x"] = {1: 10 + 5 * GPM}
+        end = 100 + 10 / GPM
+        self.see(status="printing", file="x")
+        self.see(status="printing", file="x", meter=end, progress=.5, secs=60)
+        for off in ((1,), (1,), ()):
+            self.see(status="paused", file="x", meter=end, progress=.5, secs=60, off=off)
+        n = self.t.new_roll({"left": 500}, slot=1)
+        self.see(status="completed", file="x", meter=end + 5, progress=1, secs=99)
+        self.assertAlmostEqual(self.t.left(self.s), 0)
+        self.assertAlmostEqual(self.t.left(n), 500 - 5 * GPM)
+        self.t.finish_roll("S1")
+        self.assertEqual((n, self.t.new_roll({"sample": True})), (1, self.s + 1))
+
+    def test_canceled(self):
+        self.plans["x"] = {1: 9}
+        self.see(status="printing", file="x")
+        self.see(status="printing", file="x", meter=101, progress=.3, secs=60)
+        self.see(status="cancel", file="x", meter=101, progress=.3, secs=60)
+        self.assertAlmostEqual(self.t.left(self.s), 10 - GPM)
+
+    def test_a_sample_and_a_roll_in_one_multicolor_print(self):
+        n = self.t.new_roll({"left": 500}, slot=2)
+        self.plans["x"] = Shared({1: 4, 2: 4})
+        self.see(status="printing", file="x", active=1)
+        self.see(status="printing", file="x", active=1, meter=100.8, progress=.3, secs=60)
+        self.see(status="printing", file="x", active=2, meter=100.8, progress=.3, secs=70)
+        self.see(status="printing", file="x", active=2, meter=101.6, progress=.6, secs=99)
+        self.see(status="printing", file="x", active=2, meter=102.4, progress=.9, secs=120)
+        self.see(status="completed", file="x", active=2, meter=102.4, progress=1, secs=130)
+        self.assertAlmostEqual(10 - self.t.left(self.s), 8 / 3)
+        self.assertAlmostEqual(500 - self.t.left(n), 16 / 3)
 
 
 if __name__ == "__main__":

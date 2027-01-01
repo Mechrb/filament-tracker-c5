@@ -6,7 +6,7 @@
 # name = "Filament Tracker for Creator 5 Pro"
 # description = "Numbered filament rolls for the Flashforge Creator 5 Pro. Shows what is left on each roll after every print."
 # author = "Mechrb79"
-# version = "1.1.0"
+# version = "1.1.1"
 # ///
 """Filament Tracker for the Flashforge Creator 5 Pro.
 
@@ -32,7 +32,7 @@ import uuid
 
 import orca
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 POLL_SECONDS = 5
 
 # ==================== rolls and prints ====================
@@ -306,10 +306,11 @@ class Tracker:
             self.run("UPDATE slots SET roll=?, prev=NULL, ask=0 WHERE slot=?", n, slot)
 
     def ask_again(self, slot, now=None):
-        """The person swapped a roll and the printer did not notice."""
+        """The person swapped a roll and the printer did not notice.
+        Asking twice changes nothing: filament used since the first time must stay with the answer."""
         with self.atomic():
             self.run("UPDATE slots SET prev=COALESCE(roll,prev), roll=NULL, ask=1, since=? "
-                     "WHERE slot=?", now or time.time(), slot)
+                     "WHERE slot=? AND present=1 AND ask=0", now or time.time(), slot)
 
     def _see_slots(self, slots, now):
         for s in slots:
@@ -392,7 +393,8 @@ class Tracker:
             self.run("UPDATE jobs SET plan=? WHERE id=?", json.dumps(plan), job["id"])
         if not plan:
             last = self.one("SELECT slot FROM uses WHERE job=? ORDER BY id DESC LIMIT 1", job["id"])
-            plan = {active or (last["slot"] if last else 0): 1}
+            on = self.on if d["status"] != "gone" else 0
+            plan = {active or on or (last["slot"] if last else 0): 1}
         total = sum(plan.values()) or 1
         for slot, g in plan.items():
             s = self.one("SELECT material FROM slots WHERE slot=?", slot)
@@ -448,10 +450,13 @@ class Tracker:
             spare = max(0, meters - room)
             if spare < MISSED_METERS:
                 spare = 0
-        self._spread(job, meters - spare, {"status": "gone"}, now)
+        self._spread(job, meters - spare, {"status": "closing"}, now)
         used = self._used(job["id"])
-        done = (d["status"].lower() == "completed" and d.get("printFileName") == job["file"]) \
-            or job["progress"] >= 0.99 or (planned and job["from_start"] and used >= planned * 0.93)
+        # A print the printer says was canceled never counts as finished, however far it got.
+        canceled = job["state"] == "stopped" or (d["status"].lower().startswith("cancel")
+                                                 and (d.get("printFileName") or job["file"]) == job["file"])
+        done = not canceled and ((d["status"].lower() == "completed" and d.get("printFileName") == job["file"])
+                                 or job["progress"] >= 0.99 or (planned and job["from_start"] and used >= planned * 0.93))
         self._finish(job, bool(done), now)
         return spare
 
@@ -487,6 +492,9 @@ class Tracker:
                             meters = expected
                     job = self._start(d, plan, now, fresh or (known and gap))
                     self.on = 0
+                elif progress < 0.02 and not job["from_start"] and self._used(job["id"]) < 1:
+                    # The first reading still showed the last print's progress. This one is just starting.
+                    self.run("UPDATE jobs SET from_start=1 WHERE id=?", job["id"])
                 if type(slot) is int and slot > 0:
                     self.on = slot
                 self._spread(job, meters, d, now)
@@ -497,6 +505,8 @@ class Tracker:
                 self._missed(spare, d, {}, now)
             elif job:
                 self._spread(job, meters, d, now)
+                if status.startswith("cancel"):
+                    self.run("UPDATE jobs SET state='stopped' WHERE id=?", job["id"])
             elif gap and last is not None:
                 self._missed(meters, d, plan_for(name) if name else {}, now)
 
@@ -1167,7 +1177,7 @@ function rack(){
       spool(r.number,r.left/r.full_g,r.hex,`${name(r.number)}, ${g(r.left)} left`),
       h("div",{class:"g"},g(r.left)),h("p",{},title(r)),r.low&&h("p",{class:"bad"},"Running low"),
       h("button",{class:"link",onclick:()=>rollDlg(r.number)},"Details"),"\u2003",
-      h("button",{class:"link",onclick:act(async()=>{await post("slot/ask",{slot:s.slot});askDlg(s.slot)})},"Swap roll"));
+      h("button",{class:"link",onclick:act(async()=>{await post("slot/ask",{slot:s.slot});if(S.slots.find(x=>x.slot===s.slot)?.ask)askDlg(s.slot)})},"Swap roll"));
     if(s.present)return h("div",{class:"slot asking"},h("div",{},"Slot "+s.slot),
       spool("?",1,s.hex,"Unknown roll"),h("p",{},"Which roll is this?"),h("p",{},s.material),
       h("button",{onclick:()=>askDlg(s.slot)},"Tell me the roll"));
